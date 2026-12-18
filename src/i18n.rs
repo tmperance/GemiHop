@@ -127,16 +127,13 @@ impl Lang {
     }
 
     pub fn tooltip_disconnected(self) -> &'static str {
-        self.pick(
-            "GemiHop · Wave Link 연결 대기 중...",
-            "GemiHop · Waiting for Wave Link...",
-        )
+        self.pick("Wave Link 연결 대기 중...", "Waiting for Wave Link...")
     }
 
     pub fn tooltip_muted(self, name: &str) -> String {
         match self {
-            Lang::Ko => format!("GemiHop · {} (음소거)", name),
-            Lang::En => format!("GemiHop · {} (Muted)", name),
+            Lang::Ko => format!("{} (음소거)", name),
+            Lang::En => format!("{} (Muted)", name),
         }
     }
 }

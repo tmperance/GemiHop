@@ -21,8 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_NEXT, VK_PRIOR,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
@@ -285,9 +285,19 @@ fn current_lang(ctx: &TrayCtx) -> Lang {
     resolve_lang(ctx.config.borrow().language)
 }
 
-fn compute_tray_visual(ctx: &TrayCtx) -> (IconKind, String) {
-    let lang = current_lang(ctx);
-    let (connected, active) = ctx.wl.active_output_summary();
+fn tray_add_flags() -> u32 {
+    NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
+}
+
+fn tray_modify_flags(icon_changed: bool) -> u32 {
+    (if icon_changed { NIF_ICON } else { 0 }) | NIF_TIP | NIF_SHOWTIP
+}
+
+fn format_tray_visual(
+    connected: bool,
+    active: Option<(&str, f32, bool)>,
+    lang: Lang,
+) -> (IconKind, String) {
     if !connected {
         return (
             IconKind::Disconnected,
@@ -297,13 +307,22 @@ fn compute_tray_visual(ctx: &TrayCtx) -> (IconKind, String) {
     if let Some((name, level, is_muted)) = active {
         let pct = (level * 100.0).round().clamp(0.0, 100.0) as i32;
         if is_muted {
-            (IconKind::Muted, lang.tooltip_muted(&name))
+            (IconKind::Muted, lang.tooltip_muted(name))
         } else {
-            (IconKind::Connected, format!("GemiHop · {} ({}%)", name, pct))
+            (IconKind::Connected, format!("{} ({}%)", name, pct))
         }
     } else {
         (IconKind::Connected, "GemiHop".to_string())
     }
+}
+
+fn compute_tray_visual(ctx: &TrayCtx) -> (IconKind, String) {
+    let lang = current_lang(ctx);
+    let (connected, active) = ctx.wl.active_output_summary();
+    let active_ref = active
+        .as_ref()
+        .map(|(name, level, is_muted)| (name.as_str(), *level, *is_muted));
+    format_tray_visual(connected, active_ref, lang)
 }
 
 fn fill_tip(buf: &mut [u16; 128], text: &str) {
@@ -319,14 +338,21 @@ unsafe fn add_tray_icon(ctx: &mut TrayCtx) {
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = ctx.hwnd;
     nid.uID = TRAY_UID;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uFlags = tray_add_flags();
     nid.uCallbackMessage = WM_APP_TRAY_CALLBACK;
     nid.hIcon = ctx.icons.get(kind);
     fill_tip(&mut nid.szTip, &tip);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    let mut ver_nid: NOTIFYICONDATAW = zeroed();
+    ver_nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    ver_nid.hWnd = ctx.hwnd;
+    ver_nid.uID = TRAY_UID;
+    ver_nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    let _ = Shell_NotifyIconW(NIM_SETVERSION, &ver_nid);
+
+    nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 
     ctx.last_icon_kind = Some(kind);
     ctx.last_tooltip = tip;
@@ -344,7 +370,7 @@ unsafe fn update_tray_icon(ctx: &mut TrayCtx) {
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = ctx.hwnd;
     nid.uID = TRAY_UID;
-    nid.uFlags = if icon_changed { NIF_ICON } else { 0 } | if tip_changed { NIF_TIP } else { 0 };
+    nid.uFlags = tray_modify_flags(icon_changed);
     nid.hIcon = ctx.icons.get(kind);
     fill_tip(&mut nid.szTip, &tip);
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -767,7 +793,10 @@ unsafe extern "system" fn tray_wnd_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{next_cycle_index, should_suppress_rclick_open};
+    use super::{
+        format_tray_visual, next_cycle_index, should_suppress_rclick_open, tray_add_flags,
+        tray_modify_flags, IconKind, Lang, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+    };
 
     #[test]
     fn cycles_output_indices_cleanly() {
@@ -790,5 +819,42 @@ mod tests {
         assert!(should_suppress_rclick_open(false, 0, 0, 3000, 3300));
         // After >3s, normal reopen succeeds
         assert!(!should_suppress_rclick_open(true, 1000, 0, 1000, 4200));
+    }
+
+    #[test]
+    fn tray_flags_always_enable_showtip_and_format_tooltip() {
+        let add = tray_add_flags();
+        assert_eq!(add, NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP);
+
+        let mod_with_icon = tray_modify_flags(true);
+        assert_eq!(mod_with_icon, NIF_ICON | NIF_TIP | NIF_SHOWTIP);
+
+        let mod_tip_only = tray_modify_flags(false);
+        assert_eq!(mod_tip_only, NIF_TIP | NIF_SHOWTIP);
+        assert_eq!(mod_tip_only & NIF_ICON, 0);
+
+        assert_eq!(
+            format_tray_visual(false, None, Lang::Ko),
+            (
+                IconKind::Disconnected,
+                "Wave Link 연결 대기 중...".to_string()
+            )
+        );
+        assert_eq!(
+            format_tray_visual(true, Some(("Speakers (BT)", 0.42, false)), Lang::En),
+            (IconKind::Connected, "Speakers (BT) (42%)".to_string())
+        );
+        assert_eq!(
+            format_tray_visual(true, Some(("Headphones", 0.35, true)), Lang::Ko),
+            (IconKind::Muted, "Headphones (음소거)".to_string())
+        );
+        assert_eq!(
+            format_tray_visual(true, Some(("Headphones", 0.35, true)), Lang::En),
+            (IconKind::Muted, "Headphones (Muted)".to_string())
+        );
+        assert_eq!(
+            format_tray_visual(true, None, Lang::En),
+            (IconKind::Connected, "GemiHop".to_string())
+        );
     }
 }
